@@ -78,6 +78,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **`mempalace repair --mode fts-rebuild` rebuilds only the full-text index.**
+  It regenerates the FTS5 index inside `chroma.sqlite3` and leaves drawers,
+  embeddings and HNSW files alone. It reuses the automatic FTS5 heal's write:
+  content rows that disagree with the stored drawer text are restored first,
+  then the index is rebuilt, in one transaction, under the palace writer lease.
+  Unlike the heal it also runs when only FTS5's own `integrity-check` sees the
+  fault (some SQLite builds' `quick_check` cannot). It prints quick_check and
+  FTS5 `integrity-check` status before and after, succeeds only when both are
+  clean, and refuses without writing when quick_check reports damage outside
+  the index. `--dry-run` shows the status and writes nothing. A resolution
+  comment on #1599 described this mode, but it had never landed; until now the
+  only way to reach the heal on purpose was an empty `mine --mode convos`.
+  See [CLI reference](website/reference/cli.md#rebuilding-only-the-full-text-index).
 - **Windows autostart for the hub.** `deploy/windows/install-hub-task.ps1`
   registers a per-user scheduled task that runs `mempalace serve` on loopback
   at logon with no console window, through a runner that restarts it after any
@@ -176,6 +189,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **A quarantined HNSW segment no longer leaves a short vector index
+  reported as healthy.** Chroma rebuilds a renamed segment by replaying its
+  write-ahead queue, but purges that queue up to the flushed watermark, so
+  vectors the old index had already flushed never come back: on chromadb
+  1.5.9 a 2,600-drawer palace kept 601 searchable while `count()` still
+  returned 2,600, and the capacity probe stayed quiet for any loss under its
+  flush-lag threshold. Quarantine now counts the embeddings the queue cannot
+  replay and records them in `<palace>/hnsw_quarantine.json` before the
+  rename. While that record names the collection's current vector segment,
+  `hnsw_capacity_status` reports the index as diverged, which routes reads
+  to the SQLite fallback and points at `mempalace repair`. A rebuild gives
+  the collection a new segment and the record stops applying. Drawers and
+  the quarantined index directory are untouched. (#2510)
+- **A runaway HNSW index can no longer fill the disk unchecked.** Every
+  ChromaDB add, upsert and update (mining, repair rebuilds, migrate, MCP
+  writes) now runs a cheap guard first and refuses the write with an
+  actionable `HnswDiskGuardError` when a segment's `link_lists.bin` occupies
+  more than 10x its `data_level0.bin` (and over 64 MiB), or when the palace
+  volume has under 1 GiB free. The write is refused before it reaches Chroma,
+  so the palace stays as it was and readable; deletes are never blocked.
+  `link_lists.bin` is measured by allocated size (`st_blocks` on POSIX,
+  `GetCompressedFileSizeW` on Windows). Tune with `MEMPALACE_HNSW_MAX_LINK_RATIO`
+  / `hnsw_max_link_ratio` and `MEMPALACE_MIN_FREE_DISK_MB` / `min_free_disk_mb`;
+  `0` turns either check off. The guard cannot interrupt a Chroma write that is
+  already running; it stops further batches.
+  ([#1091](https://github.com/MemPalace/mempalace/issues/1091))
+- **An MCP server beside a running daemon can write again.** The daemon holds
+  the palace writer lease for its whole life, so every mutating tool on a
+  stdio MCP server answered `Peer MCP writer active`
+  until the daemon stopped. When the lease holder is the palace's own
+  registered, live daemon, write tools are now queued in it as `mcp_tool`
+  jobs and the client gets the tool's own result or error, exactly as a
+  local call would return it, without first waiting out the 10-second lease
+  wait. Any other holder (unknown, dead, a peer MCP server, a CLI mine)
+  still gets the refusal, and so do maintenance tools. The submit is never
+  retried, and a forward that fails before the daemon accepts it falls back
+  to the refusal, not to a local write. A job that was accepted but did not
+  finish within 60 seconds answers `forwarded_outcome_unknown` (JSON-RPC
+  `-32000`) with its job id instead of a refusal, so a client does not retry
+  a write that may still land. The refusal's `data` now also names
+  `holder_pid`. `MEMPALACE_HUB_FORWARD=0` turns the forwarding off.
+  ([#1888](https://github.com/MemPalace/mempalace/issues/1888))
 - Explicit `mine --mode convos --wing` names now use the same validated,
   canonical spelling as other wing writers (`A B` and `a-b` become `a_b`).
   Existing drawers under noncanonical wing names are not migrated.
