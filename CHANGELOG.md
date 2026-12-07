@@ -189,6 +189,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Bug Fixes
 
+- **EmbeddingGemma loads from a pinned model commit.**
+  - **Before:** the model, its weights and the tokenizer were downloaded from
+    the repo's moving `main`. A palace, which records only the model name,
+    would silently start mixing vectors if that repo published new weights.
+    Every cold load also asked the Hub where `main` points, even with the
+    files cached. Behind a proxy that refuses huggingface.co (HTTP 403), the
+    load failed although the model was on disk.
+  - **Now:** all three files come from commit `5090578d`, which has been
+    `main` since 2025-09-04, so existing caches keep working. A cached load
+    makes no network request.
+- HNSW staleness is baselined against each segment's own last write: embeddings rows are keyed to the collection's METADATA segment (never the HNSW dir's VECTOR segment id), so the staleness scan resolves the collection two-hop instead of silently falling back to the shared sqlite mtime for every production segment (#2891)
+- A flush newer than a segment's own-write baseline (the delete/update signature — those mutations do not advance `MAX(embeddings.created_at)`) no longer suppresses the HNSW integrity gate: the segment's pickle gets one sniff per flush version, bounded so flushed-idle wings do not log on every scan (#2891, review P2)
+- Add opt-in offline SQLite salvage for palaces whose damaged database header
+  cannot be opened (#585). Recovery runs only on a stable private snapshot,
+  preserves original files, validates recovered schema and stored text, and
+  writes a forensic manifest into a fresh directory without activating it.
 - **A quarantined HNSW segment no longer leaves a short vector index
   reported as healthy.** Chroma rebuilds a renamed segment by replaying its
   write-ahead queue, but purges that queue up to the flushed watermark, so
@@ -215,6 +231,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `0` turns either check off. The guard cannot interrupt a Chroma write that is
   already running; it stops further batches.
   ([#1091](https://github.com/MemPalace/mempalace/issues/1091))
+- **The HTTP hub answers `GET` and `DELETE` on `/mcp` with `405 Allow: POST`.**
+  The hub replies to POST with JSON and has no SSE stream or sessions.
+  `GET /mcp` returned 404 and `DELETE` returned 501, so streamable-HTTP
+  clients that probe for a stream or end their session could read the
+  endpoint as missing or the transport as unsupported. `/mcp/light` already
+  answered `GET` with 405; both endpoints now do the same for `DELETE`, after
+  the usual auth check. `DELETE` on any other path is 404.
 - **An MCP server beside a running daemon can write again.** The daemon holds
   the palace writer lease for its whole life, so every mutating tool on a
   stdio MCP server answered `Peer MCP writer active`
@@ -245,6 +268,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and leaves the file eligible for retry, the same as a failed read.
   ([#3083](https://github.com/MemPalace/mempalace/pull/3083),
   [#3082](https://github.com/MemPalace/mempalace/issues/3082))
+- **`embedding_device=cuda` (and `auto` on NVIDIA) uses the GPU with the
+  pip-installed CUDA runtime on Windows.** `onnxruntime-gpu[cuda,cudnn]`
+  installs CUDA and cuDNN as `nvidia-*` wheels, which are not on the Windows
+  DLL search path. `CUDAExecutionProvider` was still reported as available, so
+  `status` said `cuda`, but the session could not load `cublasLt64_*.dll` and
+  every embedding ran on CPU. MemPalace now calls `onnxruntime.preload_dlls()`
+  (onnxruntime >= 1.21) once per process before the first CUDA session. CPU,
+  DirectML and CoreML sessions do not pay it, and a failed preload logs one
+  warning and keeps the CPU fallback. Based on
+  [#1989](https://github.com/MemPalace/mempalace/pull/1989) by
+  [KeilerHirsch](https://github.com/KeilerHirsch).
+  ([#2981](https://github.com/MemPalace/mempalace/issues/2981))
 - `mempalace wake-up` reads a Chroma palace without importing chromadb or
   building its client, and no longer skips its recent memories ("Palace could
   not be read right now (TimeoutError)") on a large palace. The read was
